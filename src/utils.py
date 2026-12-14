@@ -35,6 +35,16 @@ from skimage.filters.rank import entropy
 from skimage.morphology import disk
 
 
+from math import ceil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import rasterio as rio
+import sys
+from tqdm import tqdm
+
+
 # --- 5. Visualisatie ---
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -73,79 +83,6 @@ def gemeente_of_interest_geodf(gpkg_path: Path, layer_name: str | None, gemeente
 
     # 4. Return het object zodat je direct kunt doorrekenen
     return chosen_gemeente
-
-
-def process_laz_to_buildings_tif(input_dir: Path, output_dir: Path, resolution: str = "0.25") -> list:
-    """
-    Verwerkt alle .laz bestanden in de input map via PDAL.\n
-    Filtert uitsluitend op gebouwen (Classification[6:6]) en exporteert als .tif.\n
-    **Output: {bestandsnaam}__gebouwen.tif**
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Zoek alle .laz bestanden (hoofdletterongevoelig)
-    laz_files = [f for f in input_dir.iterdir() if f.is_file() and f.suffix.lower() == '.laz']
-    
-    if not laz_files:
-        print(f"Geen .laz bestanden gevonden in: {input_dir}")
-        return []
-    
-    expected_outputs = [output_dir / f"{pc.stem}_gebouwen.tif" for pc in laz_files]
-    if all(out_file.exists() for out_file in expected_outputs):
-        print("Alle gebouwen-rasters bestaan al. Berekening overgeslagen.")
-        return expected_outputs
-
-    print(f"Start verwerking van {len(laz_files)} puntenwolken (Alleen Gebouwen)...")
-    output_files = []
-
-    for pc in laz_files:
-        base_name = pc.stem 
-        output_file = output_dir / f"{base_name}_gebouwen.tif"
-        output_files.append(output_file)
-        
-        if output_file.exists():
-            print(f" -> Overslaan: {base_name} (Bestand bestaat al)")
-            continue
-            
-        print(f" -> Bezig met: {base_name}")
-
-        # Pipeline definitie
-        pipeline = {
-            "pipeline": [
-                {
-                    "type": "readers.las",
-                    "filename": str(pc),
-                    "nosrs": True,                   # Negeer de ontbrekende WKT-vlag in AHN5 data
-                    "override_srs": "EPSG:28992"     # Forceer het Amersfoort/RD New coördinatensysteem
-                },
-                {
-                    "type": "filters.range",
-                    "limits": "Classification[6:6]"  # Alleen gebouwen
-                },
-                {
-                    "type": "writers.gdal",
-                    "filename": str(output_file),
-                    "resolution": resolution,
-                    "output_type": "max",  
-                    "window_size": 0                 # Geen gaten opvullen, strakke grenzen
-                }
-            ]
-        }
-        
-        process = subprocess.run(
-            ["pdal", "pipeline", "--stdin"],
-            input=json.dumps(pipeline),
-            capture_output=True,
-            text=True
-        )
-
-        if process.returncode == 0:
-            print(f"    Gereed.")
-        else:
-            print(f"    Fout:\n{process.stderr}")
-
-    print("Alle LAZ-bestanden verwerkt.")
-    return output_files
 
 
 
@@ -388,151 +325,178 @@ def clip_raster_to_shape(input_raster_path, gemeente_geometry, output_name):
     print(f"\n Clipping succesvol afgerond.")
     return out_path
 
+def create_texture_entropy_layers(
+    rgb_path, entropy_output_path, contrast_output_path, window_radius=1
+):
+    entropy_pad = Path(entropy_output_path)
+    contrast_pad = Path(contrast_output_path)
 
-def create_feature_stack_windowed(output_path, ndsm_path, ndsm_median_path, ndvi_path, 
-                                 rgb_path, infra_path, entropy_path, texture_path, 
-                                 exg_path, tpi_path, roughness_path, gebouwen_path):
-    
+    if entropy_pad.exists() and contrast_pad.exists():
+        print("Beide textuurlagen bestaan al.")
+        return entropy_pad, contrast_pad
+
+    with rio.open(rgb_path) as bron:
+        profiel = bron.profile.copy()
+        profiel.pop("photometric", None)
+        profiel.update(
+            driver="GTiff",
+            count=1,             # Elke uitvoer heeft één band.
+            dtype="float32",     # Entropie en standaardafwijking hebben decimalen.
+            nodata=-9999,
+            compress="deflate",
+            tiled=True,
+            blockxsize=512,
+            blockysize=512,
+        )
+
+        heel_beeld = Window(0, 0, bron.width, bron.height)
+        venstermaat = 2 * window_radius + 1  # Bij radius 1 is dit 3 × 3.
+
+        with (
+            rio.open(entropy_pad, "w", **profiel) as entropy_raster,
+            rio.open(contrast_pad, "w", **profiel) as contrast_raster,
+        ):
+            for _, blok in bron.block_windows(1):
+                # Lees ook de buren net buiten het blok mee.
+                leesvenster = Window(
+                    blok.col_off - window_radius,
+                    blok.row_off - window_radius,
+                    blok.width + 2 * window_radius,
+                    blok.height + 2 * window_radius,
+                ).intersection(heel_beeld)
+
+                rgb = bron.read([1, 2, 3], window=leesvenster)
+                grijs = (rgb2gray(rgb.transpose(1, 2, 0)) * 255).astype("uint8")
+
+                # Entropie meet de variatie aan grijswaarden in de omgeving.
+                entropie = entropy(grijs, disk(window_radius))
+
+                # Standaardafwijking meet hoe sterk de grijswaarden variëren.
+                grijs_float = grijs.astype("float32")
+                gemiddelde = uniform_filter(grijs_float, size=venstermaat)
+                gemiddelde_kwadraten = uniform_filter(grijs_float**2, size=venstermaat)
+                variantie = gemiddelde_kwadraten - gemiddelde**2
+                contrast = np.sqrt(np.maximum(variantie, 0))
+
+                # Schrijf alleen het oorspronkelijke blok, zonder de extra rand.
+                rij = int(blok.row_off - leesvenster.row_off)
+                kolom = int(blok.col_off - leesvenster.col_off)
+                rijen = slice(rij, rij + int(blok.height))
+                kolommen = slice(kolom, kolom + int(blok.width))
+
+                entropy_raster.write(entropie[rijen, kolommen], 1, window=blok)
+                contrast_raster.write(contrast[rijen, kolommen], 1, window=blok)
+
+    return entropy_pad, contrast_pad
+
+
+def create_feature_stack_windowed(
+    output_path, ndsm_path, ndsm_median_path, ndvi_path,
+    rgb_path, infra_path, entropy_path, texture_path,
+    exg_path, tpi_path, roughness_path, gebouwen_path,
+    *,
+    maskeer_gebouwen=True,
+):
     out_path = Path(output_path)
+
     if out_path.exists():
-        print(f"Bestand bestaat al. Berekening overgeslagen: {out_path}")
+        print(f"Stack bestaat al. Berekening overgeslagen: {out_path}")
         return out_path
 
-    with rio.open(ndvi_path) as src_master, \
-         rio.open(rgb_path) as src_rgb, \
-         rio.open(infra_path) as src_nir, \
-         rio.open(entropy_path) as src_ent, \
-         rio.open(texture_path) as src_tex, \
-         rio.open(exg_path) as src_exg, \
-         rio.open(tpi_path) as src_tpi, \
-         rio.open(roughness_path) as src_rough, \
-         rio.open(ndsm_path) as src_ndsm, \
-         rio.open(ndsm_median_path) as src_median, \
-         rio.open(gebouwen_path) as src_geb:
+    with (
+        rio.open(ndvi_path) as src_master,
+        rio.open(rgb_path) as src_rgb,
+        rio.open(infra_path) as src_nir,
+        rio.open(entropy_path) as src_ent,
+        rio.open(texture_path) as src_tex,
+        rio.open(exg_path) as src_exg,
+        rio.open(tpi_path) as src_tpi,
+        rio.open(roughness_path) as src_rough,
+        rio.open(ndsm_path) as src_ndsm,
+        rio.open(ndsm_median_path) as src_median,
+        rio.open(gebouwen_path) as src_geb,
+    ):
+        nodata = -9999.0
+        meta = src_master.meta.copy()
+        meta.update(
+            count=13,
+            dtype="float32",
+            nodata=nodata,
+            compress="deflate",
+            predictor=3,
+            zlevel=6,
+            BIGTIFF="YES",
+            tiled=True,
+            blockxsize=512,
+            blockysize=512,
+        )
 
-        master_meta = src_master.meta.copy()
-        
-        master_meta.update({
-            "count": 13,
-            "dtype": 'float32',
-            "compress": 'deflate',  
-            "predictor": 3,         
-            "zlevel": 6,            
-            "BIGTIFF": "YES",
-            "tiled": True,
-            "blockxsize": 512,      
-            "blockysize": 512,
-            "nodata": -9999         
-        })
+        out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        print(f"Start windowed processing voor {out_path.name}")
+        # De definitieve bestandsnaam verschijnt pas als alle blokken klaar zijn.
+        with TemporaryDirectory(dir=out_path.parent) as tijdelijke_map:
+            tijdelijk_pad = Path(tijdelijke_map) / out_path.name
 
-        with rio.open(out_path, "w", **master_meta) as dst:
-            dst.descriptions = ['nDSM', 'nDSM_Median', 'NDVI', 'Red', 'Green', 'Blue', 'NIR', 'entropy', 'texture', 'ExG', 'TPI', 'Roughness', 'gebouwen']
-            
-            for ij, window in src_master.block_windows():
-                win_h, win_w = window.height, window.width
-                chunk = np.zeros((13, win_h, win_w), dtype='float32')
+            with rio.open(tijdelijk_pad, "w", **meta) as dst:
+                dst.descriptions = (
+                    "nDSM", "nDSM_Median", "NDVI", "Red", "Green", "Blue",
+                    "NIR", "entropy", "texture", "ExG", "TPI", "Roughness",
+                    "gebouwen",
+                )
 
-                chunk[2] = src_master.read(1, window=window).astype('float32') 
-                chunk[3:6] = src_rgb.read(window=window).astype('float32')     
-                chunk[6] = src_nir.read(1, window=window).astype('float32')    
-                chunk[7] = src_ent.read(1, window=window).astype('float32')    
-                chunk[8] = src_tex.read(1, window=window).astype('float32')
-                chunk[9] = src_exg.read(1, window=window).astype('float32')
-                chunk[10] = src_tpi.read(1, window=window).astype('float32')
-                chunk[11] = src_rough.read(1, window=window).astype('float32')
+                # Rond naar boven af, want ook een kleiner randblok telt mee.
+                blokhoogte, blokbreedte = dst.block_shapes[0]
+                totaal_blokken = (
+                    ceil(dst.height / blokhoogte)
+                    * ceil(dst.width / blokbreedte)
+                )
 
-                win_bounds = src_master.window_bounds(window)
-                for src_ext, idx in [(src_ndsm, 0), (src_median, 1), (src_geb, 12)]:
-                    ext_window = src_ext.window(*win_bounds)
-                    chunk[idx] = src_ext.read(1, window=ext_window, out_shape=(win_h, win_w)).astype('float32')
+                blokken = tqdm(
+                    dst.block_windows(1),
+                    total=totaal_blokken,
+                    desc="Featurestack schrijven",
+                    unit="blok",
+                    file=sys.stdout,
+                    leave=True,
+                )
 
-                gebouw_masker = chunk[12] > 0
-                chunk[0:12, gebouw_masker] = -9999
-                np.nan_to_num(chunk, copy=False, nan=-9999)
+                for _, venster in blokken:
+                    hoogte = int(venster.height)
+                    breedte = int(venster.width)
+                    chunk = np.empty((13, hoogte, breedte), dtype="float32")
 
-                dst.write(chunk, window=window)
+                    # Deze rasters gebruiken hetzelfde pixelgrid als NDVI.
+                    chunk[2] = src_master.read(1, window=venster, out_dtype="float32")
+                    chunk[3:6] = src_rgb.read((1, 2, 3), window=venster, out_dtype="float32")
+                    chunk[6] = src_nir.read(1, window=venster, out_dtype="float32")
+                    chunk[7] = src_ent.read(1, window=venster, out_dtype="float32")
+                    chunk[8] = src_tex.read(1, window=venster, out_dtype="float32")
+                    chunk[9] = src_exg.read(1, window=venster, out_dtype="float32")
+                    chunk[10] = src_tpi.read(1, window=venster, out_dtype="float32")
+                    chunk[11] = src_rough.read(1, window=venster, out_dtype="float32")
 
-    print(f"Stack opgeslagen: {out_path.name}")
+                    # Zoek voor hoogte en BAG dezelfde uitsnede via kaartcoördinaten.
+                    grenzen = src_master.window_bounds(venster)
+                    for bron, band in [(src_ndsm, 0), (src_median, 1), (src_geb, 12)]:
+                        bronvenster = bron.window(*grenzen)
+                        chunk[band] = bron.read(
+                            1,
+                            window=bronvenster,
+                            out_shape=(hoogte, breedte),
+                            out_dtype="float32",
+                        )
+
+                    if maskeer_gebouwen:
+                        gebouw_masker = chunk[12] > 0
+                        chunk[:12, gebouw_masker] = nodata
+
+                    np.nan_to_num(chunk, copy=False, nan=nodata)
+                    dst.write(chunk, window=venster)
+
+            tijdelijk_pad.replace(out_path)
+
+    print(f"Stack opgeslagen: {out_path}")
     return out_path
-
-
-def create_texture_entropy_layers(rgb_path, entropy_output_path, contrast_output_path, window_radius=1):
-    """
-    Genereert entropie- en contrastlagen (std) met windowed processing.
-    Geoptimaliseerd voor grote rasters (>4GB) en floating-point compressie.
-    """
-    ent_path, con_path = Path(entropy_output_path), Path(contrast_output_path)
-    
-    # Skip als bestanden al bestaan
-    if ent_path.exists() and con_path.exists():
-        return ent_path, con_path
-
-    pad = window_radius + 2 
-    
-    with rio.open(rgb_path) as src:
-        # 1. Metadata voorbereiden met Predictor 3 en Deflate
-        profile = src.profile.copy()
-        profile.update({
-            "dtype": rio.float32,
-            "count": 1,
-            "nodata": -9999,
-            "compress": "deflate",  # Sterkere compressie voor texturen
-            "predictor": 3,         # Floating-point predictor: cruciaal voor float32 besparing!
-            "zlevel": 6,            # Balans tussen snelheid en compressie
-            "tiled": True,
-            "blockxsize": 512,      # Grotere blokken voor efficiëntere I/O op SSD
-            "blockysize": 512,
-            "BIGTIFF": "YES"        # Verplicht voor 25cm regio-mosaics
-        })
-        
-        windows_list = list(src.block_windows())
-        total = len(windows_list)
-        
-        with rio.open(ent_path, 'w', **profile) as dst_ent, \
-             rio.open(con_path, 'w', **profile) as dst_std:
-            
-            print(f"Start textuurberekening ({total} blokken)...")
-            
-            for i, (ij, window) in enumerate(windows_list):
-                # Bereken padded window voor context rondom de randen
-                read_win = Window(
-                    window.col_off - pad, window.row_off - pad,
-                    window.width + 2*pad, window.height + 2*pad
-                ).intersection(Window(0, 0, src.width, src.height))
-                
-                # Lees RGB en converteer naar grijs (uint8 voor entropie)
-                rgb_block = src.read([1, 2, 3], window=read_win)
-                # Transpose van (Bands, H, W) naar (H, W, Bands) voor skimage
-                gray_block = (rgb2gray(np.transpose(rgb_block, (1, 2, 0))) * 255).astype(np.uint8)
-                
-                # --- Berekening 1: Entropie (Lokale complexiteit) ---
-                ent_block = entropy(gray_block, disk(window_radius))
-                
-                # --- Berekening 2: Contrast (Standaard Deviatie via snelle filter) ---
-                f_block = gray_block.astype(np.float32)
-                # Gebruik window_radius*2+1 om een oneven diameter te krijgen
-                size = window_radius * 2 + 1
-                c1 = uniform_filter(f_block, size=size)
-                c2 = uniform_filter(f_block * f_block, size=size)
-                std_block = np.sqrt(np.maximum(c2 - c1**2, 0))
-                
-                # --- Padding verwijderen en schrijven ---
-                r_start = window.row_off - read_win.row_off
-                c_start = window.col_off - read_win.col_off
-                
-                out_slice = (slice(r_start, r_start + window.height), 
-                             slice(c_start, c_start + window.width))
-                
-                dst_ent.write(ent_block[out_slice].astype(np.float32), 1, window=window)
-                dst_std.write(std_block[out_slice].astype(np.float32), 1, window=window)
-                
-                if i % 100 == 0:
-                    print(f"Voortgang: {i}/{total} blokken voltooid", end='\r')
-
-    print(f"\nTextuurlagen succesvol opgeslagen in {ent_path.parent}")
-    return ent_path, con_path
 
 
 def maak_training_dataset_tiled(raster_path, vector_path, output_csv_path):
